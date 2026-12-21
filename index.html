@@ -285,6 +285,49 @@
       transform: none;
     }
 
+    .btn[hidden] { display: none; }
+
+    .btn-retry {
+      width: auto;
+      display: inline-block;
+      margin-top: 20px;
+    }
+
+    .loading-hint {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    .loading-hint[hidden] { display: none; }
+
+    .loading-spinner {
+      width: 16px; height: 16px;
+      border: 2px solid rgba(115,115,115,0.3);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin-plain 0.6s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin-plain { to { transform: rotate(360deg); } }
+
+    .form-status {
+      margin-top: 16px;
+      font-size: 14px;
+      color: #dc2626;
+    }
+
+    .form-status[hidden] { display: none; }
+
+    .field.is-invalid .input,
+    .field.is-invalid .textarea {
+      border-color: #dc2626;
+    }
+
     .btn-loading .btn-text { visibility: hidden; }
     .btn-loading .spinner { display: block; }
 
@@ -543,8 +586,14 @@
         </div>
         <div class="card-body">
           <form id="credential-form" method="POST">
+            <div class="loading-hint" id="loading-hint" role="status" aria-live="polite">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span>Formular wird geladen&hellip;</span>
+            </div>
             <div id="fields-container"></div>
-            <button type="submit" class="btn" id="submit-btn">
+            <p class="form-status" id="form-status" role="alert" hidden></p>
+            <!-- Erst sichtbar und bedienbar, wenn die Feldliste vollständig aufgebaut ist -->
+            <button type="submit" class="btn" id="submit-btn" hidden disabled>
               <span class="btn-text">Sicher übermitteln</span>
               <span class="spinner"></span>
             </button>
@@ -601,7 +650,8 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--accent);"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
         </div>
         <h2 class="error-title">Vorübergehend nicht erreichbar</h2>
-        <p class="error-text">Der Service ist momentan nicht verfügbar.<br>Bitte versuchen Sie es in wenigen Minuten erneut.</p>
+        <p class="error-text" id="unavailable-text">Der Service ist momentan nicht verfügbar.<br>Bitte versuchen Sie es in wenigen Minuten erneut.</p>
+        <button type="button" class="btn btn-retry" id="retry-btn">Erneut laden</button>
       </div>
     </main>
 
@@ -643,9 +693,54 @@
     const unavailableView = document.getElementById('unavailable-view');
     const form = document.getElementById('credential-form');
     const btn = document.getElementById('submit-btn');
+    const loadingHint = document.getElementById('loading-hint');
+    const formStatus = document.getElementById('form-status');
+    const fieldsContainer = document.getElementById('fields-container');
+    const retryBtn = document.getElementById('retry-btn');
+    const unavailableText = document.getElementById('unavailable-text');
+    const UNAVAILABLE_DEFAULT_HTML = unavailableText.innerHTML;
 
     var currentKey = '';
     var currentKeyNote = '';
+    // Formular gilt erst als bereit, wenn die Feldliste vollständig aufgebaut ist.
+    // Vorher ist der Button versteckt und deaktiviert, und der Submit-Handler
+    // bricht ab (auch bei Enter/implizitem Submit).
+    var formReady = false;
+    var submitting = false;
+    var renderSeq = 0;
+
+    function setFormReady(ready) {
+      formReady = ready;
+      btn.hidden = !ready;
+      btn.disabled = !ready;
+      loadingHint.hidden = ready;
+    }
+
+    function showFormStatus(msg) {
+      formStatus.textContent = msg || '';
+      formStatus.hidden = !msg;
+    }
+
+    function resetViews() {
+      formView.style.display = '';
+      successView.classList.remove('active');
+      errorView.classList.remove('active');
+      invalidView.classList.remove('active');
+      unavailableView.classList.remove('active');
+      unavailableText.innerHTML = UNAVAILABLE_DEFAULT_HTML;
+    }
+
+    function showUnavailable(msg) {
+      setFormReady(false);
+      showFormStatus('');
+      formView.style.display = 'none';
+      if (msg) unavailableText.textContent = msg;
+      unavailableView.classList.add('active');
+    }
+
+    function isUsableField(field) {
+      return !!field && typeof field.name === 'string' && field.name.trim() !== '';
+    }
 
     function getUrlKey() {
       var params = new URLSearchParams(window.location.search);
@@ -694,31 +789,45 @@
         return;
       }
 
-      // Show loading state
+      // Ladezustand: Hinweis sichtbar, Button versteckt und deaktiviert
+      var seq = ++renderSeq;
+      setFormReady(false);
+      showFormStatus('');
       document.getElementById('form-title').textContent = 'Wird geladen\u2026';
       document.getElementById('form-desc').textContent = '';
-      document.getElementById('fields-container').innerHTML = '';
+      fieldsContainer.innerHTML = '';
 
       var config = await loadConfig(currentKey);
 
-      if (!config.valid) {
-        formView.style.display = 'none';
-        if (config.error === 'service_unavailable' || config.error === 'service_error') {
-          unavailableView.classList.add('active');
-        } else {
+      // Eine neuere Ladeanfrage (Hash-Wechsel, Wiederholen) hat Vorrang
+      if (seq !== renderSeq) return;
+
+      if (!config || !config.valid) {
+        if (config && config.error !== 'service_unavailable' && config.error !== 'service_error') {
+          setFormReady(false);
+          formView.style.display = 'none';
           invalidView.classList.add('active');
+        } else {
+          showUnavailable();
         }
         return;
       }
 
-      currentKeyNote = config.key_note || '';
       var route = config.route;
+      // Leere oder kaputte Feldliste nie als fertig behandeln
+      if (!route || !Array.isArray(route.fields) || route.fields.length === 0 ||
+          !route.fields.every(isUsableField)) {
+        showUnavailable('Das Formular konnte nicht vollständig geladen werden. Bitte laden Sie es erneut.');
+        return;
+      }
+
+      currentKeyNote = config.key_note || '';
 
       document.getElementById('form-title').textContent = route.title;
       document.getElementById('form-desc').textContent = route.description;
       document.title = route.title + ' \u2014 automatiks.io';
 
-      var container = document.getElementById('fields-container');
+      var container = fieldsContainer;
       container.innerHTML = '';
 
       route.fields.forEach(function(field) {
@@ -765,13 +874,61 @@
         container.appendChild(div);
       });
 
+      if (container.querySelectorAll('input, textarea').length !== route.fields.length) {
+        container.innerHTML = '';
+        showUnavailable('Das Formular konnte nicht vollständig geladen werden. Bitte laden Sie es erneut.');
+        return;
+      }
+
+      setFormReady(true);
+      showFormStatus('');
+
       var firstInput = container.querySelector('input, textarea');
       if (firstInput) setTimeout(function() { firstInput.focus(); }, 300);
     }
 
+    // Prüft vor jedem Absenden, ob das Formular bereit ist und alle Pflichtfelder
+    // gefüllt sind. Gibt eine Meldung zurück oder null, wenn alles passt.
+    function checkBeforeSubmit() {
+      if (!formReady) return 'Das Formular wird noch geladen. Bitte warten Sie einen Moment.';
+      var els = fieldsContainer.querySelectorAll('input, textarea');
+      if (els.length === 0) return 'Das Formular wird noch geladen. Bitte warten Sie einen Moment.';
+      var firstBad = null;
+      els.forEach(function(el) {
+        var bad = (el.required && el.value.trim() === '') || !el.checkValidity();
+        el.closest('.field').classList.toggle('is-invalid', bad);
+        if (bad && !firstBad) firstBad = el;
+      });
+      if (firstBad) {
+        firstBad.focus();
+        return 'Bitte füllen Sie alle Pflichtfelder korrekt aus.';
+      }
+      return null;
+    }
+
+    fieldsContainer.addEventListener('input', function(e) {
+      var field = e.target.closest('.field');
+      if (field) field.classList.remove('is-invalid');
+      if (!formStatus.hidden && formReady) showFormStatus('');
+    });
+
+    retryBtn.addEventListener('click', function() {
+      resetViews();
+      renderForm();
+    });
+
     form.addEventListener('submit', function(e) {
       e.preventDefault();
+      if (submitting) return;
 
+      var problem = checkBeforeSubmit();
+      if (problem) {
+        showFormStatus(problem);
+        return;
+      }
+      showFormStatus('');
+
+      submitting = true;
       btn.disabled = true;
       btn.classList.add('btn-loading');
 
@@ -783,6 +940,7 @@
         if (value.length > 500) tooLong = true;
       });
       if (tooLong) {
+        submitting = false;
         showError('Eingabe zu lang. Maximal 500 Zeichen pro Feld.');
         return;
       }
@@ -843,7 +1001,8 @@
         showError('Übertragung fehlgeschlagen. Bitte kontaktieren Sie uns direkt unter info@automatiks.io.');
       })
       .finally(function() {
-        btn.disabled = false;
+        submitting = false;
+        btn.disabled = !formReady;
         btn.classList.remove('btn-loading');
       });
     });
@@ -859,11 +1018,7 @@
     // Init
     renderForm();
     window.addEventListener('hashchange', function() {
-      formView.style.display = '';
-      successView.classList.remove('active');
-      errorView.classList.remove('active');
-      invalidView.classList.remove('active');
-      if (unavailableView) unavailableView.classList.remove('active');
+      resetViews();
       renderForm();
     });
   </script>
