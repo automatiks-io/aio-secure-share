@@ -758,9 +758,14 @@
           body: JSON.stringify({ action: 'validate', key: key, route: routeHint }),
           signal: controller.signal
         });
+        if (!res.ok) {
+          clearTimeout(timeout);
+          return { valid: false, error: 'service_error' };
+        }
+        // Zeitlimit gilt bis der Inhalt vollständig gelesen ist, nicht nur bis zu den Headern
+        var data = await res.json();
         clearTimeout(timeout);
-        if (!res.ok) return { valid: false, error: 'service_error' };
-        return await res.json();
+        return data;
       } catch (e) {
         clearTimeout(timeout);
         return { valid: false, error: 'service_unavailable' };
@@ -1018,6 +1023,9 @@
     // Init
     renderForm();
     window.addEventListener('hashchange', function() {
+      // Während einer laufenden Übermittlung nicht neu aufbauen, sonst zeigt
+      // das neue Formular Spinner/Erfolg der alten Übermittlung
+      if (submitting) return;
       resetViews();
       renderForm();
     });
